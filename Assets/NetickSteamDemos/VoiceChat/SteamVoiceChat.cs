@@ -1,6 +1,7 @@
-using System.Collections;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.InputSystem;
 using Netick;
 using Netick.Unity;
 using Steamworks;
@@ -11,8 +12,10 @@ namespace Netick.Transports.Facepunch.Extras
 {
     public class SteamVoiceChat : NetickBehaviour
     {
-        const int VoiceDataID = 0;
-        public Dictionary<int, int> ConnectionIdToPlayerObjectID;
+        private const byte VoiceDataID = 0;
+        private const int HeaderSize = 1 + sizeof(int);
+        private const int MaxPacketSize = 896;
+        private readonly List<(NetworkPlayerId peer, long slot)> _connections = new();
 
         private enum VoicePollType
         {
@@ -23,37 +26,28 @@ namespace Netick.Transports.Facepunch.Extras
         [SerializeField]
         private VoicePollType VoicePollMethod = VoicePollType.FixedUpdate;
 
-        private MemoryStream localVoiceStream;
-        private MemoryStream compressedDataReceived;
-        private MemoryStream uncompressedDataReceived;
+        private readonly MemoryStream localVoiceStream = new(4096);
+        private readonly MemoryStream compressedDataReceived = new(MaxPacketSize);
+        private readonly MemoryStream uncompressedDataReceived = new();
+        private readonly byte[] packet = new byte[MaxPacketSize];
 
-        private byte[] compressedVoiceData;
-        //private byte[] myCompressedVoiceData;
-        //private byte[] receivedCompressedVoiceData;
-
-        private uint optimalRate;
-        private uint voiceBufferSize;
-        private float[] voiceBuffer;
-
-        private int playbackBuffer;
-        private int dataPosition;
-        private int dataReceived;
-
-        public override unsafe void NetworkStart()
+        public override void NetworkStart()
         {
-            ConnectionIdToPlayerObjectID = new Dictionary<int, int>();
             Sandbox.Events.OnDataReceived += OnDataReceived;
+            Sandbox.Events.OnShutdown += StopRecording;
+        }
 
-            compressedVoiceData = new byte[1024];
-            //receivedCompressedVoiceData = new byte[1024];
-            //myCompressedVoiceData = new byte[1024];
-            localVoiceStream = new MemoryStream(compressedVoiceData);
-            compressedDataReceived = new MemoryStream();
-            uncompressedDataReceived = new MemoryStream();
+        public override void NetworkDestroy()
+        {
+            Sandbox.Events.OnDataReceived -= OnDataReceived;
+            Sandbox.Events.OnShutdown -= StopRecording;
+            StopRecording(Sandbox);
+        }
 
-            optimalRate = SteamUser.OptimalSampleRate;
-            voiceBufferSize = optimalRate * 5;
-            voiceBuffer = new float[voiceBufferSize];
+        private void StopRecording(NetworkSandbox sandbox)
+        {
+            if (SteamClient.IsValid && sandbox.IsPrimary)
+                SteamUser.VoiceRecord = false;
         }
 
         public override void NetworkUpdate()
@@ -70,92 +64,75 @@ namespace Netick.Transports.Facepunch.Extras
 
         void CheckAndSendVoiceData()
         {
-            if (Sandbox.IsServer)
-            {
-                if (Sandbox.LocalPlayer == null)
-                    return;
-                if (!ConnectionIdToPlayerObjectID.ContainsKey(0))
-                    return;
-            }
-            if (!SteamClient.IsValid)
+            if (!Sandbox.IsPrimary || !SteamClient.IsValid || Sandbox.IsResimulating)
                 return;
 
-            //UnityEngine.Profiling.Profiler.BeginSample("vc");
-            if (Steamworks.SteamUser.HasVoiceData)
-            {
-                int numBytes = Steamworks.SteamUser.ReadVoiceData(localVoiceStream);
-                localVoiceStream.Position = 0;
+            bool record = Sandbox.InputEnabled && Keyboard.current != null && Keyboard.current.vKey.isPressed;
+            if (SteamUser.VoiceRecord != record)
+                SteamUser.VoiceRecord = record;
+            if (!SteamUser.HasVoiceData || !Sandbox.LocalPeer.IsValid)
+                return;
 
-                if (Sandbox.IsServer)
-                    SendVoiceDataToClients(Sandbox, ConnectionIdToPlayerObjectID[0], numBytes);
-                else
-                    Sandbox.ConnectedServer.SendData(VoiceDataID, compressedVoiceData, numBytes, TransportDeliveryMethod.Unreliable);
-            }
+            localVoiceStream.SetLength(0);
+            int length = SteamUser.ReadVoiceData(localVoiceStream);
+            if (length <= 0 || length > MaxPacketSize - HeaderSize)
+                return;
 
-            SteamUser.VoiceRecord = Input.GetKey(KeyCode.V);
-            //UnityEngine.Profiling.Profiler.EndSample();
+            packet[0] = VoiceDataID;
+            BinaryPrimitives.WriteInt32LittleEndian(packet.AsSpan(1), Sandbox.LocalPeer.Id);
+            localVoiceStream.GetBuffer().AsSpan(0, length).CopyTo(packet.AsSpan(HeaderSize));
+            var data = packet.AsSpan(0, HeaderSize + length);
+            SendToPeers(Sandbox.LocalPeer, data);
         }
 
-        unsafe void OnDataReceived(NetworkSandbox sandbox, NetworkConnection sender, byte id, byte* data, int length, TransportDeliveryMethod transportDeliveryMethod)
+        private void OnDataReceived(NetworkSandbox sandbox, NetworkPlayerId sender, ReadOnlySpan<byte> data)
         {
-            if (id == VoiceDataID)
+            if (data.Length <= HeaderSize || data.Length > MaxPacketSize || data[0] != VoiceDataID)
+                return;
+
+            if (sandbox.StartMode == NetworkStartMode.Peer)
             {
-                if (sandbox.IsServer)
-                {
-                    for (int i = 0; i < length; i++)
-                        compressedVoiceData[i] = data[i];
-
-                    //GameObject GO = (GameObject)(sender.PlayerObject);
-                    //NetworkObject NO = GO.GetComponent<NetworkObject>();
-                    //int userNetworkID = NO.Id;
-                    int userNetworkID = ConnectionIdToPlayerObjectID[sender.PlayerId];
-
-                    //play back the voice chat on host
-                    DecompressVoice(userNetworkID, length);
-
-                    SendVoiceDataToClients(sandbox, userNetworkID, length, sender);
-                }
-                else
-                {
-                    for (int i = 0; i < length; i++)
-                        compressedVoiceData[i] = data[i];
-
-                    int userNetworkID = BitConverter.ToInt32(compressedVoiceData, length - 4);
-
-                    DecompressVoice(userNetworkID, length - 4);
-                }
+                if (!sandbox.HasPlayer(sender))
+                    return;
             }
+            else if (sandbox.IsServer)
+            {
+                if (!sandbox.HasPlayer(sender))
+                    return;
+
+                // only the server can relay another player's voice
+                data.CopyTo(packet);
+                BinaryPrimitives.WriteInt32LittleEndian(packet.AsSpan(1), sender.Id);
+                SendToPeers(sender, packet.AsSpan(0, data.Length));
+            }
+            else
+            {
+                sender = new NetworkPlayerId(BinaryPrimitives.ReadInt32LittleEndian(data.Slice(1)));
+                if (!sandbox.HasPlayer(sender))
+                    return;
+            }
+
+            if (SteamClient.IsValid && sandbox.TryGetPlayerObject<SteamVoiceClient>(sender, out var speaker))
+                DecompressVoice(speaker, data.Slice(HeaderSize));
         }
 
-        unsafe void SendVoiceDataToClients(NetworkSandbox sandbox, int playerID, int length, NetworkConnection clientsConnection = null)
+        private void SendToPeers(NetworkPlayerId sender, ReadOnlySpan<byte> data)
         {
-            //append player id to the end of the voice data buffer
-            byte* idPointer = (byte*)&playerID;
-            for (int i = 0; i < 4; i++)
-                compressedVoiceData[length + i] = idPointer[i];
-
-            //send the voice chat data
-            foreach (NetworkPlayerId playerId in sandbox.Players)
-            {
-                NetworkConnection conn = sandbox.GetPlayerById(playerId) as NetworkConnection;
-                if (conn != null && conn != clientsConnection)
-                    conn.SendData(VoiceDataID, compressedVoiceData, length + 4, TransportDeliveryMethod.Unreliable);
-            }
+            Sandbox.GetConnections(_connections);
+            foreach (var (peer, _) in _connections)
+                if (peer != sender)
+                    Sandbox.SendData(peer, data, reliable: false);
         }
 
-        void DecompressVoice(int clientID, int length)
+        private void DecompressVoice(SteamVoiceClient speaker, ReadOnlySpan<byte> data)
         {
-            compressedDataReceived.Write(compressedVoiceData, 0, length);
+            compressedDataReceived.SetLength(0);
+            compressedDataReceived.Write(data);
             compressedDataReceived.Position = 0;
-
-            int uncompressedWritten = SteamUser.DecompressVoice(compressedDataReceived, length, uncompressedDataReceived);
-            compressedDataReceived.Position = 0;
-
-            byte[] outputBuffer = uncompressedDataReceived.GetBuffer();
-
-            if (Sandbox.TryGetBehaviour<SteamVoiceClient>(clientID, out SteamVoiceClient cl))
-                cl.VoiceDataReceived(outputBuffer, uncompressedWritten);
-            uncompressedDataReceived.Position = 0;
+            uncompressedDataReceived.SetLength(0);
+            int written = SteamUser.DecompressVoice(compressedDataReceived, data.Length, uncompressedDataReceived);
+            if (written > 0)
+                speaker.VoiceDataReceived(uncompressedDataReceived.GetBuffer(), written);
         }
     }
 }

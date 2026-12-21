@@ -3,14 +3,22 @@ using System.Collections.Generic;
 using System.Threading.Tasks;
 using UnityEngine;
 using Netick.Unity;
-using Netick.Transports.Facepunch.Extras;
 using Netick.Transports.Facepunch;
+using Netick.Transports.Facepunch.Extras;
+using Network = Netick.Unity.Network;
 using Steamworks;
 using Steamworks.Data;
 using System.Linq;
 
-public class SteamLobbyExample : MonoBehaviour
+public partial class SteamLobbyExample : MonoBehaviour
 {
+    public enum SessionMode
+    {
+        HostClient,
+        HostMigration,
+        Peer
+    }
+
     public enum DistanceFilter
     {
         Close,
@@ -34,13 +42,17 @@ public class SteamLobbyExample : MonoBehaviour
     public static event Action<List<Lobby>> OnLobbySearchFinished;
     public static event Action OnGameServerShutdown;
     public static Lobby CurrentLobby;
-    static SteamId _lobbyOwner => CurrentLobby.Owner.Id;
-    static bool _lobbyCallbacksInitialized;
+    private SteamId _lobbyOwner;
+    private bool _creating;
+    private static bool _joiningLobby;
+    private float _nextRefresh;
+    private bool _callbacksInitialized;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
     static void OnLoad()
     {
         CurrentLobby = default;
+        _joiningLobby = false;
         OnLobbyEnteredEvent = delegate { };
         OnLobbyLeftEvent = delegate { };
         OnLobbySearchStart = delegate { };
@@ -52,20 +64,24 @@ public class SteamLobbyExample : MonoBehaviour
     [SerializeField] bool LeaveLobbyWhenHostLeaves = true;
 
     [Header("Lobby Host Settings")]
+    [SerializeField] private SessionMode HostMode = SessionMode.HostClient;
     [SerializeField] int NumberOfSlots = 16;
 
     [Header("Lobby Search Settings")]
-    [Tooltip("this is just so that you dont find other peoples lobbies while testing with app id 480! make it unique!")]
-    [SerializeField] string GameName = "Your Games Name";
+    [Tooltip("Use the same value on both machines to find each other on Steam App ID 480.")]
+    [SerializeField] string GameName = "Netick3-Facepunch";
     [SerializeField] DistanceFilter LobbySearchDistance = DistanceFilter.WorldWide;
     [SerializeField] int MinimumSlotsAvailable = 1;
 
     [Header("Netick Settings")]
-    [SerializeField] NetworkTransportProvider Transport;
+    [SerializeField] FacepunchTransportProvider Transport;
     [SerializeField] GameObject SandboxPrefab;
     [SerializeField] int Port = 4050;
+    [SerializeField] NetworkObject[] Prefabs;
 
     public static SteamId SteamID => SteamClient.SteamId;
+
+    #region callbacks
 
     private void Start()
     {
@@ -78,94 +94,82 @@ public class SteamLobbyExample : MonoBehaviour
     void OnDestroy()
     {
         SteamInitializer.OnInitialize -= InitLobbyCallbacks;
-        FacepunchTransport.OnSteamSocketServerStarted -= OnNetickServerStarted;
-        FacepunchTransport.OnSteamSocketClientDisconnect -= DisconnectedFromServer;
-        FacepunchTransport.OnSteamSocketShutdown -= OnNetickShutdown;
+        if (!_callbacksInitialized)
+            return;
+
+        SteamFriends.OnGameLobbyJoinRequested -= JoinRequested;
+        SteamMatchmaking.OnLobbyCreated -= OnLobbyCreated;
+        SteamMatchmaking.OnLobbyEntered -= OnLobbyEntered;
+        SteamMatchmaking.OnLobbyMemberLeave -= OnMemberLeft;
+        SteamMatchmaking.OnLobbyMemberDisconnected -= OnMemberLeft;
+        SteamMatchmaking.OnLobbyDataChanged -= RefreshLobby;
+        _sandbox?.Shutdown();
     }
 
     private void InitLobbyCallbacks()
     {
-        FacepunchTransport.OnSteamSocketServerStarted += OnNetickServerStarted;
-        FacepunchTransport.OnSteamSocketClientDisconnect += DisconnectedFromServer;
-        FacepunchTransport.OnSteamSocketShutdown += OnNetickShutdown;
-        SteamNetworkingUtils.InitRelayNetworkAccess();  //initialize steam relay since we intend to use it
-
-        if (_lobbyCallbacksInitialized)
+        if (_callbacksInitialized)
             return;
-        _lobbyCallbacksInitialized = true;
 
-        SteamFriends.OnGameLobbyJoinRequested += async (lobby, steamId) => {
-            await SteamMatchmaking.JoinLobbyAsync(lobby.Id);
-        };
-
+        _callbacksInitialized = true;
+        SteamNetworkingUtils.InitRelayNetworkAccess();
+        SteamFriends.OnGameLobbyJoinRequested += JoinRequested;
         SteamMatchmaking.OnLobbyCreated += OnLobbyCreated;
+        SteamMatchmaking.OnLobbyEntered += OnLobbyEntered;
+        SteamMatchmaking.OnLobbyMemberLeave += OnMemberLeft;
+        SteamMatchmaking.OnLobbyMemberDisconnected += OnMemberLeft;
+        SteamMatchmaking.OnLobbyDataChanged += RefreshLobby;
 
-        SteamMatchmaking.OnLobbyMemberJoined += (lobby, friend) => {
-            Debug.Log(friend.Name + " Joined the lobby");
-        };
-
-        SteamMatchmaking.OnLobbyEntered += (lobby) => {
-            //if (lobby.Id != CurrentLobby.Id)
-            //    LeaveLobby();
-
-            Debug.Log($"You joined {lobby.GetData(LobbyNameKey)}");
-            CurrentLobby = lobby;
-            OnLobbyEnteredEvent?.Invoke(lobby);
-
-            if (AutoStartServerWithLobby && !lobby.IsOwnedBy(SteamClient.SteamId))
-                ConnectToGameServer();
-        };
-
-        SteamMatchmaking.OnLobbyMemberLeave += (lobby, friend) => {
-            Debug.Log(friend.Name + " Left the lobby");
-
-            if (LeaveLobbyWhenHostLeaves && friend.Id == _lobbyOwner)
-                LeaveLobby();
-        };
-
-        SteamMatchmaking.OnChatMessage += (lobby, friend, message) => {
-            Debug.Log($"From {friend.Name}: {message}");
-        };
-
-        SteamMatchmaking.OnLobbyDataChanged += (lobby) => {
-
-        };
-
-        SteamMatchmaking.OnLobbyMemberDataChanged += (lobby, friend) => {
-
-        };
-
-        SteamMatchmaking.OnLobbyGameCreated += (lobby, ip, port, serverGameId) => {
-            if (serverGameId != 0)
-                Debug.Log("A server has been associated with this Lobby");
-
-            if (AutoStartServerWithLobby && !lobby.IsOwnedBy(SteamClient.SteamId))
-                ConnectToGameServer();
-        };
-
-
-        //THIS CODE WILL AUTO JOIN A LOBBY IF THE GAME WAS LAUNCHED BY CLICKING "join friend" ON STEAM
-        string[] args = System.Environment.GetCommandLineArgs();
-        if (args.Length >= 2)
+        string[] args = Environment.GetCommandLineArgs();
+        for (int i = 0; i + 1 < args.Length; i++)
         {
-            for (int i = 0; i < args.Length - 1; i++)
+            if (args[i].Equals("+connect_lobby", StringComparison.OrdinalIgnoreCase) &&
+                ulong.TryParse(args[i + 1], out ulong id) && id != 0)
             {
-                if (args[i].ToLower() == "+connect_lobby")
-                {
-                    if (ulong.TryParse(args[i + 1], out ulong lobbyID))
-                    {
-                        if (lobbyID > 0)
-                        {
-                            SteamMatchmaking.JoinLobbyAsync(lobbyID);
-                        }
-                    }
-                    break;
-                }
+                _ = JoinLobby(id);
+                break;
             }
         }
     }
 
-    #region Lobby Stuff
+    private void JoinRequested(Lobby lobby, SteamId friend)
+    {
+        if (_creating || _joiningLobby || CurrentLobby.Id == lobby.Id)
+            return;
+        LeaveLobby();
+        _ = JoinLobby(lobby.Id);
+    }
+
+    private void OnLobbyEntered(Lobby lobby)
+    {
+        CurrentLobby = lobby;
+        _lobbyOwner = lobby.Owner.Id;
+        OnLobbyEnteredEvent?.Invoke(lobby);
+        RefreshLobby(lobby);
+    }
+
+    private void OnMemberLeft(Lobby lobby, Friend friend)
+    {
+        if (lobby.Id != CurrentLobby.Id || friend.Id != _lobbyOwner)
+            return;
+        if (Mode == SessionMode.HostClient && LeaveLobbyWhenHostLeaves)
+            LeaveLobby();
+        else
+            RefreshLobby(lobby);
+    }
+
+    private void Update()
+    {
+        if (!SteamClient.IsValid || CurrentLobby.Id == 0 || Time.unscaledTime < _nextRefresh)
+            return;
+
+        _nextRefresh = Time.unscaledTime + 0.5f;
+        RefreshLobby(CurrentLobby);
+    }
+
+    #endregion
+
+    #region lobby
 
     LobbyType _lobbyType;
     public LobbyType CurrentLobbyType => _lobbyType;
@@ -175,10 +179,6 @@ public class SteamLobbyExample : MonoBehaviour
 
         if (!SteamClient.IsValid)
             return;
-
-        _lobbyType = LobbyType.Public;
-
-        Lobby[] lobbies;
 
         LobbyQuery query = SteamMatchmaking.LobbyList.WithSlotsAvailable(MinimumSlotsAvailable).WithKeyValue("GameName", GameName);
 
@@ -190,65 +190,67 @@ public class SteamLobbyExample : MonoBehaviour
             _ => query
         };
 
-        lobbies = await query.RequestAsync();
-
-        if (lobbies == null)
-        {
-            Debug.Log("No lobbies found");
-            //CreateLobby(0);
+        var lobbies = await query.RequestAsync() ?? Array.Empty<Lobby>();
+        if (!this || !SteamClient.IsValid)
             return;
-        }
 
-        List<Lobby> ValidMatches = new List<Lobby>();
+        var matches = lobbies.Where(l => l.MemberCount > 0 && TryGetMode(l, out _)).Distinct().ToList();
 
-        foreach (var lobby in lobbies)
-        {
-            if (!ValidMatches.Contains(lobby) && lobby.MemberCount != 0)
-                ValidMatches.Add(lobby);
-        }
-
-        OnLobbySearchFinished?.Invoke(ValidMatches);
+        OnLobbySearchFinished?.Invoke(matches);
     }
 
     public void CreateLobby(LobbyType lobbyType = LobbyType.Public)
     {
+        if (!SteamClient.IsValid || CurrentLobby.Id != 0 || Network.IsRunning || _creating || _joiningLobby)
+            return;
+
+        _creating = true;
+        _lobbyMode = HostMode;
         _lobbyType = lobbyType;
-        SteamMatchmaking.CreateLobbyAsync();
+        _ = SteamMatchmaking.CreateLobbyAsync(NumberOfSlots);
     }
 
     public void CreateLobby(int lobbyType = 0)
     {
-        _lobbyType = (LobbyType)lobbyType;
-        SteamMatchmaking.CreateLobbyAsync();
+        CreateLobby((LobbyType)lobbyType);
     }
 
     void OnLobbyCreated(Result status, Lobby lobby)
     {
+        _creating = false;
+        if (status != Result.OK)
+        {
+            Debug.LogWarning($"Steam lobby creation failed: {status}");
+            return;
+        }
         CurrentLobby = lobby;
+        _lobbyOwner = SteamID;
 
         lobby.SetData("GameName", GameName);
-        lobby.SetData(LobbyNameKey, $"{SteamClient.Name}'s lobby.");
-        WaitForPingLocation();
-        lobby.SetJoinable(true);
-        //NetickConfig config = Resources.Load<NetickConfig>("netickConfig");
-        //lobby.MaxMembers = config.GetMaxPlayers;
+        lobby.SetData(ModeKey, Mode.ToString());
+        UpdateOwnerDetails();
         lobby.MaxMembers = NumberOfSlots;
 
-        Debug.Log($"lobby {lobby.Id} was created");
-
         SetLobbyType();
+        lobby.SetJoinable(true);
 
         if (AutoStartServerWithLobby)
             StartGameServer();
     }
-    
-    async void WaitForPingLocation()
+
+    private void UpdateOwnerDetails()
+    {
+        CurrentLobby.SetData(LobbyNameKey, $"{SteamClient.Name}'s lobby");
+        WaitForPingLocation(CurrentLobby.Id);
+    }
+
+    async void WaitForPingLocation(SteamId lobbyId)
     {
         await SteamNetworkingUtils.WaitForPingDataAsync();
 
-        if (!CurrentLobby.IsOwnedBy(SteamClient.SteamId))
+        if (!this || !SteamClient.IsValid || CurrentLobby.Id != lobbyId || !CurrentLobby.IsOwnedBy(SteamID))
             return;
-            
+
         var pingLocation = SteamNetworkingUtils.LocalPingLocation;
         if (pingLocation.HasValue)
             CurrentLobby.SetData(LobbyLocationKey, pingLocation.Value.ToString());
@@ -280,99 +282,46 @@ public class SteamLobbyExample : MonoBehaviour
 
     public static async Task JoinLobby(ulong id)
     {
-        await SteamMatchmaking.JoinLobbyAsync(id);
+        if (_joiningLobby || !SteamClient.IsValid || CurrentLobby.Id != 0 || id == 0 || Network.IsRunning)
+            return;
+
+        _joiningLobby = true;
+        try
+        {
+            if (!(await SteamMatchmaking.JoinLobbyAsync(id)).HasValue)
+                Debug.LogWarning("Could not join the Steam lobby.");
+        }
+        finally
+        {
+            _joiningLobby = false;
+        }
     }
 
     public void LeaveLobby()
     {
-        Friend me = new Friend(SteamID);
-        if (!CurrentLobby.Members.Contains(me))
-        {
-            //Debug.Log("trying to leave a lobby ur not a part of!");
+        if (!SteamClient.IsValid || CurrentLobby.Id == 0)
             return;
-        }
-        Debug.Log("leaving lobby");
-        if (CurrentLobby.IsOwnedBy(SteamID))
+        if (CurrentLobby.IsOwnedBy(SteamID) && !TransferSession())
         {
             CurrentLobby.SetJoinable(false);
             CurrentLobby.SetPrivate();
+            EndSession();
         }
-        CurrentLobby.Leave();
-        DisconnectedFromServer();
-        OnLobbyLeftEvent?.Invoke();
+
+        _sandbox?.Shutdown();
+        _seenSession = null;
+        var previous = CurrentLobby;
         CurrentLobby = default;
-    }
-    #endregion
-
-    #region Server Stuff
-
-    public void StartGameServer()
-    {
-        if (!CurrentLobby.IsOwnedBy(SteamClient.SteamId))
-        {
-            Debug.LogWarning("you cant start a server, you dont own the lobby");
-            return;
-        }
-        if (Netick.Unity.Network.IsRunning)
-        {
-            Debug.LogWarning("a game server is already running");
-            return;
-        }
-
-        Netick.Unity.Network.StartAsHost(Transport, Port, SandboxPrefab);
+        _lobbyOwner = default;
+        previous.Leave();
+        OnLobbyLeftEvent?.Invoke();
     }
 
     #endregion
-
-    #region Client Stuff
-    public void ConnectToGameServer()
-    {
-        uint ip = 0;
-        ushort port = 4050;
-        SteamId serverID = 0;
-        if (!CurrentLobby.GetGameServer(ref ip, ref port, ref serverID) || serverID == 0)
-        {
-            Debug.LogWarning("Trying to connect to the lobbys server, but one has not been assigned");
-            return;
-        }
-
-        var sandbox = Netick.Unity.Network.StartAsClient(Transport, Port, SandboxPrefab);
-        sandbox.Connect(Port, CurrentLobby.Owner.Id.ToString());
-    }
-    #endregion
-
-    public void DisconnectFromServer()
-    {
-        DisconnectedFromServer();
-    }
-
-    public void DisconnectedFromServer()
-    {
-        if (Netick.Unity.Network.IsRunning)
-        {
-            Debug.Log("Shutting Down Netick....");
-            Netick.Unity.Network.Shutdown(true);
-        }
-    }
-
-    public void OnNetickServerStarted()
-    {
-        if (CurrentLobby.Owner.Id == SteamClient.SteamId)
-        {
-            CurrentLobby.SetGameServer(SteamClient.SteamId);
-        }
-    }
-
-    public void OnNetickShutdown()
-    {
-        OnGameServerShutdown?.Invoke();
-        if (CurrentLobby.IsOwnedBy(SteamClient.SteamId))
-            CurrentLobby.SetGameServer("127.0.0.1", 0);
-    }
 
     public static void OpenInviteFriendsMenu()
     {
-        if (!SteamClient.IsValid)
+        if (!SteamClient.IsValid || CurrentLobby.Id == 0)
             return;
 
         SteamFriends.OpenGameInviteOverlay(CurrentLobby.Id);

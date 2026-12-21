@@ -1,286 +1,224 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
-using System.Threading.Tasks;
+using System.Globalization;
 using Steamworks;
 using Steamworks.Data;
 using UnityEngine;
-using Network = Netick.Unity.Network;
 
 namespace Netick.Transports.Facepunch
 {
-
-    public class FacepunchTransport : NetworkTransport, ISocketManager, IConnectionManager
+    /// <summary>Netick datagrams over Steam relay sockets. Addresses are Steam IDs.</summary>
+    public sealed partial class FacepunchTransport : INetworkTransport, INetworkDialer, ITransportIdentity,
+        ITransportAddresses, ITransportRoom, ISocketManager
     {
-        public static SendType SteamSendType = SendType.NoNagle;
-        public static SendType SteamSendTypeReliable = SendType.Reliable | SendType.NoNagle;
-        public static bool ForceFlush;
+        #region transport
 
-        static readonly Dictionary<Steamworks.Data.Connection, FacepunchConnection> InternalConnections = new Dictionary<Steamworks.Data.Connection, FacepunchConnection>();
+        private readonly SendType _sendType;
+        private readonly bool _forceFlush;
+        private readonly LogLevel _logLevel;
+        private readonly Dictionary<int, FacepunchConnection> _connections = new();
+        private readonly Dictionary<ulong, FacepunchConnection> _bySteamId = new();
+        private readonly List<FacepunchConnection> _outgoing = new();
+        private readonly Queue<(FacepunchConnection link, bool opened, NetConnectionEnd reason)> _changes = new();
 
-        static FacepunchConnection clientToServerConnection;
+        private ITransportHost _host;
+        private SocketManager _listener;
+        private int _port;
 
-        readonly LogLevel _logLevel;
-
-        BitBuffer _buffer;
-
-        ConnectionManager _steamConnection;
-
-        SocketManager _steamworksServer;
-
-        public bool IsServer;
+        public ulong LocalIdentity => SteamClient.IsValid ? SteamClient.SteamId.Value : 0;
 
         public FacepunchTransport(SendType sendType, bool forceFlush, LogLevel logLevel = LogLevel.Error)
         {
-            SteamSendType = sendType;
-            ForceFlush = forceFlush;
+            _sendType = sendType;
+            _forceFlush = forceFlush;
             _logLevel = logLevel;
         }
-        
-        public static SteamId SteamID { get; private set; }
-        public static event Action OnSteamSocketServerStarted;
-        public static event Action OnSteamSocketClientStarted;
-        public static event Action OnSteamSocketClientDisconnect;
-        public static event Action OnSteamSocketShutdown;
-        private static bool TransportInitialized;
 
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-        static void OnLoad()
+        public void Start(ITransportHost host, bool isServer, int port)
         {
-            OnSteamSocketServerStarted = delegate { };
-            OnSteamSocketClientStarted = delegate { };
-            OnSteamSocketClientDisconnect = delegate { };
-            OnSteamSocketShutdown = delegate { };
-            TransportInitialized = false;
-            InternalConnections.Clear();
-            clientToServerConnection = null;
-        }
-
-        public static SteamId GetPlayerSteamID(NetworkPlayer player)
-        {
-            //return server player id
-            if (player is Server) return SteamID;
-
-            //return client player id
-            var networkConnection = (NetworkConnection)player;
-            var facepunchConnection = (FacepunchConnection)networkConnection.TransportConnection;
-            return facepunchConnection.PlayerSteamID;
-        }
-
-        private Queue<FacepunchConnection> _freeConnections = new Queue<FacepunchConnection>();
-        public override void Init()
-        {
-            if (_logLevel <= LogLevel.Developer)
-                Debug.Log($"[{nameof(FacepunchTransport)}] - Initializing Transport");
-
+            if (_host != null)
+                throw new InvalidOperationException("Transport is already running.");
             if (!SteamClient.IsValid)
+                throw new InvalidOperationException("Initialize SteamClient before starting the Facepunch transport.");
+
+            _host = host ?? throw new ArgumentNullException(nameof(host));
+            _port = port;
+            try
             {
-                if (_logLevel <= LogLevel.Error)
-                    Debug.Log($"[{nameof(FacepunchTransport)}] - SteamClient wasn't initialized. " +
-                              "Read more on how to set up transport: https://github.com/Milk-Drinker01/Netick2-Facepunch-Transport");
-                return;
-            }
-
-            SteamID = SteamClient.SteamId;
-
-            if (_logLevel <= LogLevel.Developer)
-                Debug.Log($"[{nameof(FacepunchTransport)}] - Fetched user Steam ID.");
-
-            _buffer = new BitBuffer(createChunks: false);
-
-            for (int i = 0; i < Engine.MaxClients; i++)
-                _freeConnections.Enqueue(new FacepunchConnection());
-        }
-
-        public override void Run(RunMode mode, int port)
-        {
-            switch (mode)
-            {
-                case RunMode.Server:
+                if (isServer || InRoom)
                 {
-                    if (_logLevel <= LogLevel.Developer)
-                        Debug.Log($"[{nameof(FacepunchTransport)}] - Starting as server");
-
-                    _steamworksServer = SteamNetworkingSockets.CreateRelaySocket<SocketManager>(port);
-                    _steamworksServer.Interface = this;
-
-                    IsServer = true;
-                    OnSteamSocketServerStarted?.Invoke();
-                    break;
+                    _listener = SteamNetworkingSockets.CreateRelaySocket<SocketManager>(port);
+                    _listener.Interface = this;
                 }
-                case RunMode.Client:
+                JoinSession();
+            }
+            catch
+            {
+                Stop();
+                throw;
+            }
+        }
+
+        public void Stop()
+        {
+            if (_host == null)
+                return;
+
+            _host = null;
+            LeaveSession();
+            if (_listener != null)
+                _listener.Interface = null;
+            foreach (var link in _connections.Values)
+                link.Close();
+            if (SteamClient.IsValid)
+                _listener?.Close();
+
+            _listener = null;
+            _connections.Clear();
+            _bySteamId.Clear();
+            _outgoing.Clear();
+            _changes.Clear();
+        }
+
+        private void Track(FacepunchConnection link)
+        {
+            _connections.Add(link.Id, link);
+            _bySteamId.Add(link.PlayerSteamID, link);
+            if (link.Outgoing)
+                _outgoing.Add(link);
+        }
+
+        internal void Opened(FacepunchConnection link) => _changes.Enqueue((link, true, default));
+
+        internal void Closed(FacepunchConnection link, NetConnectionEnd reason)
+        {
+            if (link.Closed)
+                return;
+            link.Close();
+            _changes.Enqueue((link, false, reason));
+        }
+
+        public void Poll()
+        {
+            while (_host != null && _changes.TryDequeue(out var change))
+            {
+                var link = change.link;
+                if (change.opened)
                 {
+                    if (link.Closed || link.Connected)
+                        continue;
+                    link.Connected = true;
                     if (_logLevel <= LogLevel.Developer)
-                            Debug.Log($"[{nameof(FacepunchTransport)}] - Starting as client");
-
-                    IsServer = false;
-                    OnSteamSocketClientStarted?.Invoke();
-                    break;
+                        Debug.Log($"Connected to Steam user {link.PlayerSteamID}.");
+                    _host.TransportConnected(link.Id);
+                    continue;
                 }
-            }
-        }
 
-        public override void Shutdown()
-        {
-            try {
-                _steamConnection?.Close();
-                _steamworksServer?.Close();
-                _steamworksServer = null;
-                _steamConnection = null;
-                InternalConnections.Clear();
-                clientToServerConnection = null;
-            }
-            catch (Exception e) {
-                if (_logLevel <= LogLevel.Error)
-                    Debug.Log($"[{nameof(FacepunchTransport)}] - Shutting down error: {e}");
+                _connections.Remove(link.Id);
+                _bySteamId.Remove(link.PlayerSteamID);
+                _outgoing.Remove(link);
+                if (link.Connected)
+                    _host.TransportDisconnected(link.Id);
+                // room dials retry until both members see the same lobby data
+                else if (link.Outgoing && !InRoom)
+                    _host.TransportConnectFailed(change.reason is NetConnectionEnd.Remote_Timeout or NetConnectionEnd.Misc_Timeout
+                        ? ConnectionFailedReason.Timeout : ConnectionFailedReason.Refused);
             }
 
-            OnSteamSocketShutdown?.Invoke();
+            _listener?.Receive();
+            for (int i = 0; i < _outgoing.Count; i++)
+                _outgoing[i].Poll();
         }
 
-        public override void PollEvents()
+        public void Send(int connectionId, ReadOnlySpan<byte> data)
         {
-            _steamworksServer?.Receive();
-            _steamConnection?.Receive();
+            if (_connections.TryGetValue(connectionId, out var connection) && connection.Connected && !connection.Closed)
+                connection.Send(data, _sendType, _forceFlush);
         }
 
-        public override void Disconnect(TransportConnection connection)
+        public void Disconnect(int connectionId)
         {
-            FacepunchConnection facepunchConnection = (FacepunchConnection)connection;
-            facepunchConnection.Connection.Flush();
-            facepunchConnection.Connection.Close();
-            InternalConnections.Remove(facepunchConnection.Connection);
-            facepunchConnection.Reset();
-            _freeConnections.Enqueue(facepunchConnection);
-
-            if (_logLevel <= LogLevel.Developer)
-                Debug.Log($"[{nameof(FacepunchTransport)}] - Player disconnected from server.");
-        }
-
-        #region FACEPUNCH SERVER
-
-        void ISocketManager.OnConnecting(Steamworks.Data.Connection connection, ConnectionInfo info)
-        {
-            if (Engine.ConnectedPlayers.Count == Engine.MaxClients)
-            {
-                if (_logLevel <= LogLevel.Developer)
-                    Debug.Log($"[{nameof(FacepunchTransport)}] - Declining connection from Steam user {info.Identity.SteamId}. (server is full)");
-                connection.Close();
-            }
-            else
-            {
-                if (_logLevel <= LogLevel.Developer)
-                    Debug.Log($"[{nameof(FacepunchTransport)}] - Accepting connection from Steam user {info.Identity.SteamId}.");
-                connection.Accept();
-            }
-        }
-
-        void ISocketManager.OnConnected(Steamworks.Data.Connection connection, ConnectionInfo info)
-        {
-            if (_freeConnections.Count == 0)
-            {
-                connection.Close();
+            if (!_connections.TryGetValue(connectionId, out var link) || link.Closed)
                 return;
-            }
-
-            var facepunchConnection = _freeConnections.Dequeue();
-            facepunchConnection.Connection = connection;
-            facepunchConnection.PlayerSteamID = info.Identity.SteamId;
-
-            if (InternalConnections.TryAdd(connection, facepunchConnection))
-            {
-                if (_logLevel <= LogLevel.Developer)
-                    Debug.Log($"[{nameof(FacepunchTransport)}] - Connected with Steam user {info.Identity.SteamId}.");
-                NetworkPeer.OnConnected(facepunchConnection);
-            }
-            else if (_logLevel <= LogLevel.Normal)
-                Debug.LogWarning($"[{nameof(FacepunchTransport)}] - Failed to connect client with ID {connection.Id}, client already connected.");
-
+            if (link.Connected && SteamClient.IsValid)
+                link.Connection.Flush();
+            Closed(link, NetConnectionEnd.App_Generic);
         }
 
-        void ISocketManager.OnDisconnected(Steamworks.Data.Connection connection, ConnectionInfo info)
+        public bool TryGetRemoteIdentity(int connectionId, out ulong identity)
         {
-            if (!InternalConnections.TryGetValue(connection, out var facepunchConnection))
-                return;
-
-            NetworkPeer.OnDisconnected(facepunchConnection, TransportDisconnectReason.Timeout);
-            InternalConnections.Remove(connection);
-            facepunchConnection.Reset();
-            _freeConnections.Enqueue(facepunchConnection);
-
-            if (_logLevel <= LogLevel.Developer)
-                Debug.Log($"[{nameof(FacepunchTransport)}] - Disconnected Steam user {info.Identity.SteamId}");
+            identity = _connections.TryGetValue(connectionId, out var link) ? link.PlayerSteamID : 0;
+            return identity != 0;
         }
 
-        unsafe void ISocketManager.OnMessage(Steamworks.Data.Connection connection, NetIdentity identity, IntPtr data, int size, long messageNum, long recvTime, int channel)
-        {
-            if (!InternalConnections.TryGetValue(connection, out var facepunchConnection))
-                return;
+        public string RemoteAddress(int connectionId) => TryGetRemoteIdentity(connectionId, out var identity)
+            ? identity.ToString(CultureInfo.InvariantCulture) : null;
 
-            var ptr = (byte*)data;
-            _buffer.SetFrom(ptr, size, size);
-            NetworkPeer.Receive(facepunchConnection, _buffer);
+        internal unsafe void Receive(FacepunchConnection link, IntPtr data, int size)
+        {
+            if (size > 0 && link.Connected && !link.Closed)
+                _host.ReceivePacket(link.Id, new ReadOnlySpan<byte>(data.ToPointer(), size));
         }
 
         #endregion
 
-        #region FACEPUNCH CLIENT
+        #region incoming connections
 
-        public override void Connect(string address, int port, byte[] connectionData, int connectionDataLen)
+        void ISocketManager.OnConnecting(Connection connection, ConnectionInfo info)
         {
-            if (!ulong.TryParse(address, out var ID))
-                return;
-            _steamConnection = SteamNetworkingSockets.ConnectRelay<ConnectionManager>(ID, port);
-            _steamConnection.Interface = this;
-        }
-
-        void IConnectionManager.OnConnecting(ConnectionInfo info)
-        {
-            if (_logLevel <= LogLevel.Developer)
-                Debug.Log($"[{nameof(FacepunchTransport)}] - Connecting with Steam user {info.Identity.SteamId}.");
-        }
-
-        void IConnectionManager.OnConnected(ConnectionInfo info) {
-
-            var facepunchConnection = new FacepunchConnection {
-                Connection = _steamConnection.Connection,
-            };
-
-            if (InternalConnections.TryAdd(_steamConnection.Connection, facepunchConnection))
+            ulong id = info.Identity.SteamId.Value;
+            if (_host == null || !CanAccept(id) || connection.Accept() != Result.OK)
             {
-                if (_logLevel <= LogLevel.Developer)
-                    Debug.Log($"[{nameof(FacepunchTransport)}] - Connected with Steam user {info.Identity.SteamId}.");
-
-                clientToServerConnection = facepunchConnection;
-                NetworkPeer.OnConnected(facepunchConnection);
-
+                connection.Close();
+                return;
             }
-            else if (_logLevel <= LogLevel.Normal)
-                Debug.LogWarning($"[{nameof(FacepunchTransport)}] - Failed to connect with Steam user {info.Identity.SteamId}, client already connected.");
+            Track(new FacepunchConnection(this, connection, id));
         }
 
-        void IConnectionManager.OnDisconnected(ConnectionInfo info)
+        void ISocketManager.OnConnected(Connection connection, ConnectionInfo info)
         {
-            if (clientToServerConnection != null)
-                NetworkPeer.OnDisconnected(clientToServerConnection, TransportDisconnectReason.Timeout);
-            InternalConnections.Clear();
-            clientToServerConnection = null;
-
-            if (_logLevel <= LogLevel.Developer)
-                Debug.Log($"[{nameof(FacepunchTransport)}] - You have been removed from the server (either you were kicked, or the server shut down).");
-
-            OnSteamSocketClientDisconnect.Invoke();
+            if (_connections.TryGetValue(unchecked((int)connection.Id), out var link))
+                Opened(link);
         }
 
-        unsafe void IConnectionManager.OnMessage(IntPtr data, int size, long messageNum, long recvTime, int channel)
+        void ISocketManager.OnDisconnected(Connection connection, ConnectionInfo info)
         {
-            if (clientToServerConnection == null) return;
+            if (_connections.TryGetValue(unchecked((int)connection.Id), out var link))
+                Closed(link, info.EndReason);
+        }
 
-            var ptr = (byte*)data;
-            _buffer.SetFrom(ptr, size, size);
-            NetworkPeer.Receive(clientToServerConnection, _buffer);
+        void ISocketManager.OnMessage(Connection connection, NetIdentity identity, IntPtr data, int size, long messageNum, long recvTime, int channel)
+        {
+            if (_connections.TryGetValue(unchecked((int)connection.Id), out var link))
+                Receive(link, data, size);
         }
 
         #endregion
 
+        #region outgoing connections
+
+        public void Connect(string address, int port)
+        {
+            if (_host == null || _listener != null || _outgoing.Count != 0)
+                throw new InvalidOperationException("Connect requires an idle Facepunch client.");
+            if (!ulong.TryParse(address, NumberStyles.None, CultureInfo.InvariantCulture, out ulong id) || id == 0)
+                throw new ArgumentException("Expected a Steam ID.", nameof(address));
+
+            if (port != 0)
+                _port = port;
+            Dial(id);
+        }
+
+        private void Dial(ulong id)
+        {
+            var manager = SteamNetworkingSockets.ConnectRelay<ConnectionManager>(id, _port);
+            var link = new FacepunchConnection(this, manager.Connection, id, manager);
+            manager.Interface = link;
+            Track(link);
+            if (_logLevel <= LogLevel.Developer)
+                Debug.Log($"Connecting to Steam user {id}.");
+        }
+
+        #endregion
     }
 }

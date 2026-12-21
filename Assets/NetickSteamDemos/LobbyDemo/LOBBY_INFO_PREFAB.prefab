@@ -125,7 +125,7 @@ MonoBehaviour:
     m_PersistentCalls:
       m_Calls:
       - m_Target: {fileID: -6443340990255689860}
-        m_TargetAssemblyTypeName: SteamLobbyButton, Assembly-CSharp
+        m_TargetAssemblyTypeName: Netick.Examples.Steam.SteamLobbyButton, NetickSteamDemos
         m_MethodName: OnPress
         m_Mode: 1
         m_Arguments:

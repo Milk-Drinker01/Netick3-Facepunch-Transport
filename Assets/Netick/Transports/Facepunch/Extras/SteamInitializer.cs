@@ -20,6 +20,8 @@ namespace Netick.Transports.Facepunch.Extras
         [SerializeField]
         protected uint AppID = 480;
 
+        private bool _ownsClient;
+
         void Awake()
         {
             if (instance == null)
@@ -61,15 +63,15 @@ namespace Netick.Transports.Facepunch.Extras
             {
                 try
                 {
-                    SteamClient.Init(GetAppId());
+                    SteamClient.Init(GetAppId(), false);
+                    _ownsClient = true;
                     yield break;
                 }
                 catch (Exception e)
                 {
-                    Debug.LogError(e);
+                    Debug.LogWarning($"Steam initialization failed. Check that Steam is running. {e.Message}");
                 }
-                //Debug.Log("something went wrong loading steam, make sure you have it open!");
-                yield return new WaitForSeconds(.5f);
+                yield return new WaitForSecondsRealtime(5f);
             }
         }
 
@@ -80,8 +82,17 @@ namespace Netick.Transports.Facepunch.Extras
             OnInitialize?.Invoke();
         }
 
+        private void Update()
+        {
+            if (_ownsClient && SteamClient.IsValid)
+                SteamClient.RunCallbacks();
+        }
+
         private void OnDestroy()
         {
+            if (instance != this)
+                return;
+            instance = null;
             ShutDownSteam();
         }
 
@@ -92,9 +103,9 @@ namespace Netick.Transports.Facepunch.Extras
 
         protected virtual void ShutDownSteam()
         {
-            if (SteamClient.IsValid)
+            if (_ownsClient && SteamClient.IsValid)
             {
-                Debug.Log("Steam Initializer destroyed - shutting down steam!");
+                _ownsClient = false;
                 SteamClient.Shutdown();
             }
         }

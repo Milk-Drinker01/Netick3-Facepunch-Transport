@@ -1,6 +1,4 @@
-using Steamworks;
 using Steamworks.Data;
-using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.UI;
@@ -11,6 +9,7 @@ namespace Netick.Examples.Steam
     {
         public static SteamLobbyMenu instance;
 
+        [SerializeField] private GameObject _eventSystem;
         public GameObject SearchMenu;
         public GameObject LobbyMenu;
         public GameObject LobbyContent;
@@ -19,17 +18,16 @@ namespace Netick.Examples.Steam
         public Button ConnectToServerButton;
         public Button StopServerButton;
 
-        private Stack<SteamLobbyButton> _lobbyPool = new Stack<SteamLobbyButton>();
-        private List<SteamLobbyButton> _activeLobbyButtons = new List<SteamLobbyButton>();
+        private readonly Stack<SteamLobbyButton> _lobbyPool = new();
+        private readonly List<SteamLobbyButton> _activeLobbyButtons = new();
+        private SteamLobbyExample _launcher;
 
         private SteamLobbyButton GetLobbyButton()
         {
-            if (_lobbyPool.TryPop(out SteamLobbyButton button))
-            {
-                if (button == null)
-                    return GetLobbyButton();
-                return button;
-            }
+            while (_lobbyPool.TryPop(out var button))
+                if (button != null)
+                    return button;
+
             var lobbyGO = Instantiate(LobbyInfoPrefab, LobbyContent.transform);
             return lobbyGO.GetComponent<SteamLobbyButton>();
         }
@@ -39,6 +37,10 @@ namespace Netick.Examples.Steam
             if (instance == null)
             {
                 instance = this;
+                DontDestroyOnLoad(gameObject);
+                _launcher = FindFirstObjectByType<SteamLobbyExample>();
+                _eventSystem.transform.SetParent(transform, false);
+                _eventSystem.SetActive(true);
                 SteamLobbyExample.OnLobbyEnteredEvent += JoinedLobby;
                 SteamLobbyExample.OnLobbyLeftEvent += LeftLobby;
                 SteamLobbyExample.OnLobbySearchStart += ClearLobbyList;
@@ -48,41 +50,32 @@ namespace Netick.Examples.Steam
             else
                 Destroy(gameObject);
         }
-        
-        private bool WasRunningLastFrame;
-        private void Update()
+
+        private void OnDestroy()
         {
-            bool IsRunning = Netick.Unity.Network.IsRunning;
+            if (instance != this)
+                return;
 
-            if (WasRunningLastFrame != IsRunning)
-            {
-                if (IsRunning)
-                {
-                    StartServerButton.interactable = false;
-                    ConnectToServerButton.interactable = false;
-                    StopServerButton.interactable = true;
-                }
-                else
-                {
-                    bool IsOwner = SteamLobbyExample.CurrentLobby.IsOwnedBy(SteamClient.SteamId);
-                    if (IsOwner)
-                    {
-                        StartServerButton.interactable = true;
-                        ConnectToServerButton.interactable = false;
-                    }
-                    else
-                    {
-                        StartServerButton.interactable = false;
-                        ConnectToServerButton.interactable = true;
-                    }
-                    StopServerButton.interactable = false;
-                }
-            }
-
-            WasRunningLastFrame = IsRunning;
+            instance = null;
+            SteamLobbyExample.OnLobbyEnteredEvent -= JoinedLobby;
+            SteamLobbyExample.OnLobbyLeftEvent -= LeftLobby;
+            SteamLobbyExample.OnLobbySearchStart -= ClearLobbyList;
+            SteamLobbyExample.OnLobbySearchFinished -= UpdateLobbyList;
+            SteamLobbyExample.OnGameServerShutdown -= ResetLobbyCamera;
         }
 
-        public void ClearLobbyList()
+        private void Update()
+        {
+            if (!LobbyMenu.activeSelf || _launcher == null)
+                return;
+
+            bool playing = _launcher.IsPlaying;
+            StartServerButton.interactable = _launcher.IsOwner && !playing;
+            ConnectToServerButton.interactable = _launcher.CanConnect;
+            StopServerButton.interactable = playing;
+        }
+
+        private void ClearLobbyList()
         {
             for (int i = 0; i < _activeLobbyButtons.Count; i++)
             {
@@ -92,9 +85,10 @@ namespace Netick.Examples.Steam
             _activeLobbyButtons.Clear();
         }
 
-        public void UpdateLobbyList(List<Lobby> LobbyList)
+        private void UpdateLobbyList(List<Lobby> lobbies)
         {
-            foreach (var lobby in LobbyList)
+            ClearLobbyList();
+            foreach (var lobby in lobbies)
             {
                 SteamLobbyButton lobbyButton = GetLobbyButton();
                 _activeLobbyButtons.Add(lobbyButton);
@@ -105,32 +99,27 @@ namespace Netick.Examples.Steam
 
         public void JoinedLobby(Lobby lobby)
         {
-            bool IsOwner = lobby.IsOwnedBy(SteamClient.SteamId);
-            if (IsOwner)
-            {
-                StartServerButton.interactable = true;
-                ConnectToServerButton.interactable = false;
-            }
-            else
-            {
-                StartServerButton.interactable = false;
-                ConnectToServerButton.interactable = true;
-            }
             SearchMenu.SetActive(false);
             LobbyMenu.SetActive(true);
         }
 
         public void LeftLobby()
         {
+            ClearLobbyList();
             SearchMenu.SetActive(true);
             LobbyMenu.SetActive(false);
         }
 
-        public void ResetLobbyCamera()
+        private void ResetLobbyCamera()
         {
-            Camera cam = FindObjectOfType<Camera>();
+            Camera cam = Camera.main;
             if (cam != null)
+            {
                 cam.transform.SetParent(null);
+                // the next session loads its camera before unloading this scene
+                if (cam.TryGetComponent<AudioListener>(out var listener))
+                    listener.enabled = false;
+            }
 
             Cursor.lockState = CursorLockMode.Confined;
             Cursor.visible = true;

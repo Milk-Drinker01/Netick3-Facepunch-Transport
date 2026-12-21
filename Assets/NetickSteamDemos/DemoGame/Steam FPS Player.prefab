@@ -125,7 +125,7 @@ MeshRenderer:
   m_RenderingLayerMask: 1
   m_RendererPriority: 0
   m_Materials:
-  - {fileID: 10303, guid: 0000000000000000f000000000000000, type: 0}
+  - {fileID: 2100000, guid: 4c1d11c6bb0c08d44bc41f7f911d5189, type: 2}
   m_StaticBatchInfo:
     firstSubMesh: 0
     subMeshCount: 0
@@ -223,7 +223,7 @@ MeshRenderer:
   m_RenderingLayerMask: 1
   m_RendererPriority: 0
   m_Materials:
-  - {fileID: 10303, guid: 0000000000000000f000000000000000, type: 0}
+  - {fileID: 2100000, guid: ef060b3961cc46548b2fbe0e9d5463a8, type: 2}
   m_StaticBatchInfo:
     firstSubMesh: 0
     subMeshCount: 0
@@ -292,22 +292,15 @@ MonoBehaviour:
   m_GameObject: {fileID: 7011933354638177272}
   m_Enabled: 1
   m_EditorHideFlags: 0
-  m_Script: {fileID: -1923973434, guid: da78c2c9df60edc4fb5f65b59fa57c41, type: 3}
+  m_Script: {fileID: 11500000, guid: 58d0e07834086ef40997f80096d66c64, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
-  _AoILayer: 0
-  _BroadPhaseFilter: 0
-  _NarrowPhaseFilter: 0
-  _PredictionMode: 0
-  _AddToNetworkLoop: 1
-  _IsPersistent: 0
-  _ResetInterpOnInterest: 0
-  PrefabRoot: {fileID: 0}
-  Children: []
-  PrefabIndex: -1
-  _PrefabId: 2
-  _SceneId: -1
-  _RuntimeSceneId: -1
+  _predictionMode: 0
+  _isPlayerObject: 1
+  _stateOwnerLeave: 0
+  _inputOwnerLeave: 1
+  _addToNetworkLoop: 1
+  _addToPrefabList: 1
 --- !u!114 &55311550236507960
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -317,14 +310,14 @@ MonoBehaviour:
   m_GameObject: {fileID: 7011933354638177272}
   m_Enabled: 1
   m_EditorHideFlags: 0
-  m_Script: {fileID: 682374318, guid: da78c2c9df60edc4fb5f65b59fa57c41, type: 3}
+  m_Script: {fileID: 11500000, guid: c681aceb48fa4b743b165bb90cfabc58, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
   RenderTransform: {fileID: 4519677825914407182}
   TeleportDistance: 50
   PositionPrecision: 3
-  Settings: 1
-  TransformSpace: 0
+  _settings: 5
+  _transformSpace: 1
   UseForAOIPosition: 1
   EnablePredictionErrorCorrectionSmoothing: 0
   CorrectionMultiplier: 3

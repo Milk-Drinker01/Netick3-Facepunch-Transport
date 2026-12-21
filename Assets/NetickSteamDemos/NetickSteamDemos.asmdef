@@ -1,6 +1,5 @@
 {
     "name": "NetickSteamDemos",
-    "references": ["FacepunchTransport", "UnityEngine.UI"],
-    "allowUnsafeCode": true,
-    "defineConstraints": ["NETICK_2"]
+    "references": ["FacepunchTransport", "Netick", "Netick.Unity", "UnityEngine.UI", "Unity.InputSystem"],
+    "allowUnsafeCode": false
 }

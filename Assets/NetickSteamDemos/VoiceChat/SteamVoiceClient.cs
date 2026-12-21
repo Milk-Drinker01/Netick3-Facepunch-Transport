@@ -1,5 +1,5 @@
 using UnityEngine;
-using Netick;
+using System.Threading;
 using Netick.Unity;
 using Steamworks;
 
@@ -13,76 +13,73 @@ namespace Netick.Transports.Facepunch.Extras
         [SerializeField]
         private AudioSource source;
 
-        private SteamVoiceChat _steamVoiceChat;
-
-        private uint optimalRate;
-        private uint voiceBufferSize;
         private float[] voiceBuffer;
+        private int readIndex;
+        private int writeIndex;
+        private AudioClip _clip;
 
-        private int playbackBuffer;
-        private int dataPosition;
-        private int dataReceived;
-
-        private int playerID;
-
-        public override unsafe void NetworkStart()
+        public override void NetworkStart()
         {
-            optimalRate = SteamUser.OptimalSampleRate;
-            voiceBufferSize = optimalRate * 5;
-            voiceBuffer = new float[voiceBufferSize];
+            if (IsInputOwner || !SteamClient.IsValid)
+                return;
 
-            source.clip = AudioClip.Create("VoiceData", (int)256, 1, (int)optimalRate, true, OnAudioRead, null);
+            int rate = (int)SteamUser.OptimalSampleRate;
+            voiceBuffer = new float[rate];
+            readIndex = writeIndex = 0;
+            _clip = AudioClip.Create("VoiceData", 256, 1, rate, true, OnAudioRead);
+            source.clip = _clip;
             source.loop = true;
             source.Play();
-
-            if (Sandbox.IsServer && Sandbox.TryGetComponent<SteamVoiceChat>(out _steamVoiceChat))
-            {
-                playerID = InputSource.PlayerId;
-                _steamVoiceChat.ConnectionIdToPlayerObjectID.Add(playerID, Object.Id);
-            }
         }
 
         public override void NetworkDestroy()
         {
-            if (Sandbox.IsServer && _steamVoiceChat != null)
-                _steamVoiceChat.ConnectionIdToPlayerObjectID.Remove(playerID);
+            if (_clip == null)
+                return;
+            source.Stop();
+            source.clip = null;
+            Destroy(_clip);
+            _clip = null;
+        }
+
+        private void OnDestroy()
+        {
+            if (_clip != null)
+                Destroy(_clip);
         }
 
         private void OnAudioRead(float[] data)
         {
+            int end = Volatile.Read(ref writeIndex);
+            int read = readIndex;
             for (int i = 0; i < data.Length; ++i)
             {
-                data[i] = 0;
-
-                if (playbackBuffer > 0)
+                if (read == end)
+                    data[i] = 0;
+                else
                 {
-                    dataPosition++;
-                    playbackBuffer -= 1;
-
-                    data[i] = voiceBuffer[dataPosition % voiceBufferSize];
-                    data[i] *= ChatVolume;
+                    data[i] = voiceBuffer[read] * ChatVolume;
+                    read = (read + 1) % voiceBuffer.Length;
                 }
             }
+            Volatile.Write(ref readIndex, read);
         }
 
-        public void VoiceDataReceived(byte[] uncompressed, int iSize)
+        public void VoiceDataReceived(byte[] uncompressed, int length)
         {
-            WriteToClip(uncompressed, iSize);
-        }
-
-        void WriteToClip(byte[] uncompressed, int iSize)
-        {
-            for (int i = 0; i < iSize; i += 2)
+            if (voiceBuffer == null)
+                return;
+            int read = Volatile.Read(ref readIndex);
+            int write = writeIndex;
+            for (int i = 0; i + 1 < length; i += 2)
             {
-                WriteToClip((short)(uncompressed[i] | uncompressed[i + 1] << 8) / 32767.0f);
+                int next = (write + 1) % voiceBuffer.Length;
+                if (next == read)
+                    break;
+                voiceBuffer[write] = (short)(uncompressed[i] | uncompressed[i + 1] << 8) / 32768f;
+                write = next;
             }
-        }
-
-        void WriteToClip(float f)
-        {
-            voiceBuffer[dataReceived % voiceBufferSize] = f;
-            dataReceived++;
-            playbackBuffer++;
+            Volatile.Write(ref writeIndex, write);
         }
     }
 }

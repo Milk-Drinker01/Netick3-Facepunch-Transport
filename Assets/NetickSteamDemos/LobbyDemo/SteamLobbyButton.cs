@@ -25,7 +25,7 @@ namespace Netick.Examples.Steam
             currentGeneration++;
             AssociatedLobby = lobby;
 
-            LobbyNameText.text = AssociatedLobby.GetData(SteamLobbyExample.LobbyNameKey);
+            LobbyNameText.text = lobby.GetData(SteamLobbyExample.LobbyNameKey);
             EstimateLatency(currentGeneration);
         }
 
@@ -34,18 +34,21 @@ namespace Netick.Examples.Steam
             LobbyLatencyText.text = "-ms";
             await SteamNetworkingUtils.WaitForPingDataAsync();
 
-            if (generation != currentGeneration || !gameObject.activeInHierarchy)    //prevent double set (because of pooling)
+            if (!this || generation != currentGeneration || !gameObject.activeInHierarchy || !SteamClient.IsValid)
                 return;
 
             string pingStr = AssociatedLobby.GetData(SteamLobbyExample.LobbyLocationKey);
-            while (string.IsNullOrEmpty(pingStr))
+            for (int i = 0; i < 5 && string.IsNullOrEmpty(pingStr); i++)
             {
-                if (generation != currentGeneration || !gameObject.activeInHierarchy)
-                    return;
                 AssociatedLobby.Refresh();
                 await Task.Delay(1000);
+                if (!this || generation != currentGeneration || !gameObject.activeInHierarchy || !SteamClient.IsValid)
+                    return;
                 pingStr = AssociatedLobby.GetData(SteamLobbyExample.LobbyLocationKey);
             }
+
+            if (string.IsNullOrEmpty(pingStr))
+                return;
 
             var location = NetPingLocation.TryParseFromString(pingStr);
             if (!location.HasValue)
@@ -55,7 +58,6 @@ namespace Netick.Examples.Steam
             if (ping == -1)
                 return;
 
-            //Debug.Log($"Lobby {AssociatedLobby.GetData("LobbyName")} - Est. ping: {ping}ms");
             LobbyLatencyText.text = $"{ping} ms";
         }
     }

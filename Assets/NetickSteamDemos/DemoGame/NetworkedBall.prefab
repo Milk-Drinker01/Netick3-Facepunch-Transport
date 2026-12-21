@@ -157,22 +157,13 @@ MonoBehaviour:
   m_GameObject: {fileID: 5294910979724857127}
   m_Enabled: 1
   m_EditorHideFlags: 0
-  m_Script: {fileID: -1923973434, guid: da78c2c9df60edc4fb5f65b59fa57c41, type: 3}
+  m_Script: {fileID: 11500000, guid: 58d0e07834086ef40997f80096d66c64, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
-  _AoILayer: 0
-  _BroadPhaseFilter: 0
-  _NarrowPhaseFilter: 0
-  _PredictionMode: 1
-  _AddToNetworkLoop: 1
-  _IsPersistent: 0
-  _ResetInterpOnInterest: 0
-  PrefabRoot: {fileID: 0}
-  Children: []
-  PrefabIndex: -1
-  _PrefabId: 1
-  _SceneId: -1
-  _RuntimeSceneId: -1
+  _predictionMode: 1
+  _stateOwnerLeave: 1
+  _addToNetworkLoop: 1
+  _addToPrefabList: 1
 --- !u!114 &1022673633266396152
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -182,14 +173,14 @@ MonoBehaviour:
   m_GameObject: {fileID: 5294910979724857127}
   m_Enabled: 1
   m_EditorHideFlags: 0
-  m_Script: {fileID: 1266966383, guid: da78c2c9df60edc4fb5f65b59fa57c41, type: 3}
+  m_Script: {fileID: 11500000, guid: 812d8ac8369834d40aa2280a10c66c87, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
   RenderTransform: {fileID: 952461520194059389}
   TeleportDistance: 50
   PositionPrecision: 3
-  Settings: -1
-  TransformSpace: 0
+  _settings: 15
+  _transformSpace: 1
   UseForAOIPosition: 1
   EnablePredictionErrorCorrectionSmoothing: 0
   CorrectionMultiplier: 3

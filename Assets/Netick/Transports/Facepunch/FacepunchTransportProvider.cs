@@ -2,27 +2,28 @@ using Netick.Unity;
 using Steamworks.Data;
 using UnityEngine;
 
-namespace Netick.Transports.Facepunch {
+namespace Netick.Transports.Facepunch
+{
     [CreateAssetMenu(fileName = "FacepunchTransport", menuName = "Netick/Transport/FacepunchTransport", order = 2)]
-    public class FacepunchTransportProvider : NetworkTransportProvider {
-
-        [Tooltip("ive found that No Nagle provides the best latency for me")]
+    public class FacepunchTransportProvider : NetworkTransportProvider
+    {
+        [Tooltip("Steam send mode for Netick datagrams.")]
         [SerializeField]
         SendType SteamDataSendType = SendType.NoNagle;
 
-        [Tooltip("Keep this off if you are using the NoNagle send type. turning this on disables the nagle timer.")]
+        [Tooltip("Flush after each datagram. NoNagle already bypasses the send delay.")]
         [SerializeField]
         bool FlushMessages;
 
         [SerializeField]
         LogLevel logLevel = LogLevel.Error;
 
-#if UNITY_EDITOR
-        public void OnValidate() {
-            FacepunchTransport.SteamSendType = SteamDataSendType;
-            FacepunchTransport.ForceFlush = FlushMessages;
+        public override INetworkTransport MakeTransportInstance() => new FacepunchTransport(SteamDataSendType, FlushMessages, logLevel);
+
+        /// <summary>Use the same session identifier and virtual port on every lobby member.</summary>
+        public FacepunchTransport CreateForLobby(Lobby lobby, string sessionId, bool peerToPeer)
+        {
+            return new FacepunchTransport(SteamDataSendType, FlushMessages, logLevel, lobby, sessionId, peerToPeer);
         }
-#endif
-        public override NetworkTransport MakeTransportInstance() => new FacepunchTransport(SteamDataSendType, FlushMessages, logLevel);
     }
 }
