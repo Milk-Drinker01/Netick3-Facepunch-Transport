@@ -106,7 +106,7 @@ namespace Netick.Examples.Steam
 
             _controller.Move((Velocity + 15f * Vector3.down) * Sandbox.FixedDeltaTime);
 
-            int ballLimit = Mathf.Min(480, Sandbox.Config.MaxObjects - Sandbox.Config.MaxPeers);
+            int ballLimit = Mathf.Min(480, Sandbox.Config.MaxObjects - Sandbox.Config.MaxPlayers);
             if (IsStateOwner && !IsResimulating && !duplicated && input.ShootInput && Sandbox.ObjectCount - Sandbox.PlayerCount < ballLimit)
             {
                 var ball = Sandbox.NetworkInstantiate(_ballPrefab, transform.position + transform.forward + transform.up, Quaternion.identity);
