@@ -1,6 +1,6 @@
 {
   "dependencies": {
-    "com.karrar.netick.gameobjects": "https://github.com/NetickNetworking/NetickForGameObjects.git",
+    "com.karrar.netick.gameobjects": "https://github.com/NetickNetworking/NetickForGameObjects.git#v0.5.4",
     "com.unity.ai.navigation": "2.0.13",
     "com.unity.collab-proxy": "2.12.4",
     "com.unity.ide.rider": "3.0.40",
